@@ -541,10 +541,12 @@ vhost_user_set_vring_kick(struct vhost_user_dev *dev,
     struct vhost_virtqueue *vq;
 
     file.index = ctx->msg.payload.u64 & VHOST_USER_VRING_IDX_MASK;
-    if (ctx->msg.payload.u64 & VHOST_USER_VRING_NOFD_MASK)
-        file.fd = VIRTIO_INVALID_EVENTFD;
-    else
-        file.fd = ctx->fds[0];
+    if (ctx->msg.payload.u64 & VHOST_USER_VRING_NOFD_MASK) {
+        pr_err("vring %d: NOFD (polling mode) is not supported\n",
+               file.index);
+        return VHOST_MSG_RESULT_ERR;
+    }
+    file.fd = ctx->fds[0];
     pr_debug("vring kick idx:%d file:%d\n", file.index, file.fd);
 
     vq = dev->virtqueue[file.index];
@@ -557,15 +559,18 @@ vhost_user_set_vring_kick(struct vhost_user_dev *dev,
         pr_err("vq has started, please reset the ring before using new fd\n");
         return VHOST_MSG_RESULT_ERR;
     }
+    if (file.fd == VIRTIO_INVALID_EVENTFD) {
+        pr_err("invalid kick fd for vq %d\n", file.index);
+        return VHOST_MSG_RESULT_ERR;
+    }
     vq->kickfd = file.fd;
 
     atomic_store_explicit(&vq->started, true, memory_order_release);
 
-    if (vq->kickfd != VIRTIO_INVALID_EVENTFD) {
-        if (vhost_user_set_vring_state(dev, vq, 1) < 0) {
-            pr_err("failed to enable the vring!! \n");
-            return VHOST_MSG_RESULT_ERR;
-        }
+    if (vhost_user_set_vring_state(dev, vq, 1) < 0) {
+        pr_err("failed to enable the vring!! \n");
+        atomic_store_explicit(&vq->started, false, memory_order_release);
+        return VHOST_MSG_RESULT_ERR;
     }
 
     return VHOST_MSG_RESULT_OK;
@@ -957,7 +962,9 @@ vhost_user_deinit_device(struct vhost_user_dev *dev)
 	for (i = 0; i < dev->nr_vring; i++) {
         vq = dev->virtqueue[i];
         if (vq) {
-            vhost_user_set_vring_state(dev, vq, 0);
+            /* only disable if GET_VRING_BASE did not already (e.g. VMM killed) */
+            if (atomic_exchange_explicit(&vq->started, false, memory_order_acq_rel))
+                vhost_user_set_vring_state(dev, vq, 0);
             cleanup_vq(vq);
             free(vq);
             dev->virtqueue[i] = NULL;
